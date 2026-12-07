@@ -57,6 +57,9 @@ class DeviceReaderV2:
         self.crypt_packs = []
         self._notify_generation = 0
         self._fragment_timer: asyncio.TimerHandle | None = None
+        # True while a future armed before start_notify is waiting for the
+        # first handshake packet (see read_data / _encrypt_link)
+        self._handshake_armed = False
 
     async def is_bluetooth_connected(self) -> bool:
         if self.client:
@@ -97,7 +100,31 @@ class DeviceReaderV2:
                     for attempt in range(1, self.max_retries + 1):
                         try:
                             if not self.client.is_connected:
-                                
+                                # GATT notifications do not survive a disconnect: after an
+                                # unexpected drop they must be enabled again, otherwise the
+                                # encryption handshake never receives the device's packets.
+                                self.has_notifier = False
+                                self._handshake_armed = False
+                                # No command is pending on a new connection: late
+                                # notifications are then logged at debug level.
+                                self.current_command = None
+
+                                # Use a fresh crypt module for every new connection. Reusing
+                                # the previous one lets the device accept a short handshake
+                                # after which no response can be decrypted ("invalid decrypt
+                                # len") until the integration is reloaded.
+                                self.ble_decoder_module = bleDecoder(self.oak_device)
+                                proto_data_ok = await self.ble_decoder_module.load_device_proto()
+                                if proto_data_ok == False:
+                                    _LOGGER.error(f"proto data {self.oak_device.proto_file_path} load fail!!!")
+                                    return None
+
+                                # The native BLE lib keeps the encrypted link state per serial
+                                # number, outside the Python crypt module. Clear it, or after
+                                # an unexpected drop the device completes a short handshake
+                                # and nothing can be decrypted until the integration reloads.
+                                self.ble_decoder_module.encrypt_link_clear()
+
                                 self.ble_decoder_module.start(self.enable_crypt)   # start bluetti crypt module
                                 await self.client.connect()
 
@@ -116,6 +143,14 @@ class DeviceReaderV2:
 
                     # Attach notifier if needed
                     if not self.has_notifier:
+                        # The device may send its first handshake packet as soon as
+                        # notifications are enabled, before _encrypt_link() is waiting
+                        # for it. Arm the future first so that packet is not dropped.
+                        if self.is_crypting is True:
+                            self.crypt_packs = []
+                            self._arm_notify_future()
+                            self._handshake_armed = True
+
                         await self.client.start_notify(
                             NOTIFY_UUID, self._notification_handler
                         )
@@ -224,7 +259,11 @@ class DeviceReaderV2:
             self.crypt_packs = []
             while retries < max_retries:
                 try:
-                    if self.notify_future is None or self.notify_future.done():
+                    if self._handshake_armed:
+                        # Use the future armed before start_notify: it may already
+                        # hold the first handshake packet.
+                        self._handshake_armed = False
+                    elif self.notify_future is None or self.notify_future.done():
                         self._arm_notify_future()
                     # Wait for response
                     res = await asyncio.wait_for(
@@ -273,6 +312,17 @@ class DeviceReaderV2:
     async def _async_send_command(self, command: OakReadCmd) -> bytes:
         """Send read command and return response"""
         try:
+            # encrypt message
+            length, cmd = self.ble_decoder_module.get_read_cmd_message(command)
+
+            # Some commands (e.g. DsgFullTime on the PR100V2) produce an empty
+            # message. Writing zero bytes fails on ESPHome Bluetooth proxies
+            # ("esp_ble_gattc_write_char failed, status=258"), so skip them,
+            # before a response is expected for them.
+            if not cmd:
+                _LOGGER.debug("Skipping %s: empty command message", command.fn_code)
+                return bytes()
+
             # Prepare to make request
             self.current_command = command
             self._arm_notify_future()
@@ -280,8 +330,6 @@ class DeviceReaderV2:
             # Make request
             _LOGGER.debug("Requesting %s", command.fn_code)
 
-            # encrypt message
-            length, cmd = self.ble_decoder_module.get_read_cmd_message(command)
             logging.debug("send len: " + str(length) + " message: " + cmd.hex())
 
             await self.client.write_gatt_char(WRITE_UUID, bytes(cmd))
@@ -362,7 +410,11 @@ class DeviceReaderV2:
         # Late fragments of a response we already finished, or notifies that
         # arrive after a timeout.
         if self.notify_future is None or self.notify_future.done():
-            _LOGGER.warning(
+            # With no command pending this is usually the answer to the serial
+            # number read sent during the handshake, arriving after the link is
+            # already up: harmless, so only log it at debug level.
+            _LOGGER.log(
+                logging.WARNING if self.current_command is not None else logging.DEBUG,
                 "Ignoring late BLE notification (%d bytes) for %s",
                 len(data),
                 getattr(self.current_command, "fn_code", self.current_command),
