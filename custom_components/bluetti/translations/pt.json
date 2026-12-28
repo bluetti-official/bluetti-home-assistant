@@ -20,9 +20,10 @@
         },
         "step": {
             "pick_implementation": {
-                "title": "Escolha o metodo de autenticação"
+                "title": "Escolha o método de autenticação"
             },
             "select_devices": {
+                "title": "Selecionar dispositivos",
                 "data": {
                     "devices": "Selecionar Dispositivos",
                     "control_mode": "Modo de Controlo"
@@ -32,6 +33,19 @@
                         "cloud": "Controlo na Nuvem",
                         "bluetooth": "Controlo Bluetooth"
                     }
+                }
+            },
+            "confirm_mapping": {
+                "title": "Definições BLE e transferência da biblioteca",
+                "data": {
+                    "ble_polling_interval": "Intervalo de consulta de dados por BLE (segundos)",
+                    "ble_polling_timeout": "Tempo limite da consulta de dados por BLE (segundos)",
+                    "ble_max_retries": "Número máximo de tentativas de ligação BLE"
+                },
+                "data_description": {
+                    "ble_polling_interval": "O Home Assistant atualiza os dados do dispositivo a cada N segundos; recomenda-se entre 5 e 60 segundos",
+                    "ble_polling_timeout": "Tempo limite da consulta de dados por BLE (segundos)",
+                    "ble_max_retries": "Número máximo de tentativas de ligação BLE"
                 }
             }
         }
